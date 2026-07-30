@@ -1,0 +1,1075 @@
+function CREST2_v0_1
+
+% [C]oupled [R]ainfall, [E]rosion, [S]ilicate weathering, [T]ectonics, and [T]opography (CREST^2)
+
+% Description
+% Simple single-sided orogenic wedge model incorporating spatially varied rainfall, rock uplift rate, and chemical weathering.
+% Model is described in Leonard et al. (submitted), please cite this paper for model usage and descriptions
+ 
+% Usage
+% All parameters can be edited in the Model Run Setup section below. (Lines 16-111).
+% Once parameters are set, runs will commence by typing function name into the Command Window line.
+
+% Notes
+% Code can be accessed via: https://github.com/jsleonard-geomorph
+
+%% Model Run Setup
+
+solve_type = 'convergence rate';    % options:
+                                    % 1) 'convergence rate' - solve with fixed erodibility and varying convergence rates (range set below)
+                                    % 2) 'erodibility' - solve with fixed convergence rate and varying erodibility (default range is two orders of magnitude: 0.1*Kp to 10*Kp)
+
+% Incoming subducting slab thickness
+T = 10e3;               % m                 effective accreted thickness of subducting plate 
+
+% Accretionary Flux - only used if 'solve_type' = 'covergence_rate'
+Vc_min = 5e-3;          % m/yr              minimum convergence rate
+Vc_max = 1e-1;          % m/yr              maximum convergence rate
+Vc_steps = 100;         %                   number of convergence rate steps (higher = longer run)
+
+% Erodibility range - default range is two orders of magnitude range centered on Kp - only used if 'solve_type' set to 'erodibility'
+Vc_slice = 2e-2;        % m/yr              convergence rate for erodibility comparison
+Kp_steps = 100;         % number of erodibility steps  (higher = longer run)
+
+% Numerical - length adjustment
+Lp_increase = 1e2;      % m         % length prowedge increases each iteration when optimizing mass balance (lower = longer run but higher mass balance precision)
+
+% Choose rainfall model
+rainfall_model = 'gaussian rain';   % options:
+                                    % 1) 'uniform rain' - fixed uniform rainfall rate
+                                    % 2) 'roe orographic' - spatially varied rainfall solved with model by Roe et al. 200X
+                                    % 3) 'roe orographic-uniform' - spatially uniform, magnitude varies with each iteration based on average from roe_orographic rainfall model
+                                    % 4) 'gaussian rain' - spatilly varied rainfall calculated from gaussian function parameters, approximating orographic rainfall
+                                    % 5) 'gaussian rain-uniform' - spatially uniform rainfall, magnitude varies with each iteration based on average from gauusian rainfall function 
+
+
+% Uniform rainfall - only used if 'rainfall_model' set to 'uniform rain'
+uniform_rainfall_rate = 2; % m/yr
+
+% Roe orographic rainfall parameters - only used if 'rainfall_model' set to 'roe orographic' or 'roe orographic-uniform'
+u = 4;                  % m/s [2]           wind speed
+vf = 7;                 % m/s [7]           vertical fall velocity
+tau_g = 1000;           % s [1000]          hydrometeor formation timscale (?)
+tau_ev = 50;          % s [2000]          evaporation timescale
+Hm = 3e3;               % m                 e-folding moisture scale height
+qo = 5;                 % g/kg [4]         
+po = 1e3;               % kg/m^3 [1e3]      density of water
+
+% Gaussian rainfall parameters - only used if 'rainfall_model' set to 'gaussian rain' or 'gaussian rain-uniform'
+R_peak_amp = 1.5;       % m/yr              precip amplitude above minimum    
+R_peak_loc = 0.6;       % [0.2 & 0.8]       peak rainfall location relative to orogen width: 1 = toe of wedge, 0 = crest
+R_peak_std = 30e3;      % km                standard dev. (~width) of rainfall peak
+R_amp_mod = 8e-4;       % [] ~8e-4                addition/subtraction scale factor multiplied by wedge height (variable each interation)
+R_std_mod = 1;          % []    1            addition/subtraction scale factor multiplied by wedge height (variable each interation)
+minR = 0.05;            % m/yr              minimum rainfall (windward side)
+ef_x = 10000;           % m                 e-folding length of rainfall decay at topographic crest
+
+% Choose uplift model
+uplift_model = 'gaussian uplift';   % options:
+                                    % 1) 'uniform uplift' - spatially uniform uplift, magnitude varies with accetionary flux
+                                    % 2) 'gaussian uplift' - spatially varied uplift calculated with gaussian function parameters
+
+% Gaussian uplift parameters - only used if 'uplift_model' set to 'gaussian uplift'  
+U_peak_loc = 0.99;      %                   peak uplift location relative to orogen width: 1 = toe of wedge, 0 = range crest
+U_peak_std = 40e3;      % km                standard dev. (~width) of uplift peak
+
+U_std_mod = 0;       % []                addition/subtraction scale factor multiplied by wedge height (variable each interation)
+
+
+% Model dimensional parameters and wedge angle
+xmin = -400e3;          % m                 length of prowedge side of model domain                 
+xmax = 400e3;           % m                 length of retrowedge side of model domain
+dx = 50;                % m                 grid cell size (lower = longer run) important: may need to adjust z_tolerance
+
+% prowedge and retro wedge taper angles
+alpha_p = 2;            % degrees           prowedge taper angle
+alpha_r = 5;            % degrees           retrowedge taper angle
+
+% Stream power parameters
+mn = 0.5;               % near 0.5 recommended (0.4-0.6 is typical range)
+n = 2;                  % n>1 likely more realistic mechanistically; evidence suggests n~2 is broadly appropriate; n=1 common in literature but empirical evidence does not support a n=1 in general
+                        
+                        % IMPORTANT: Kp, m, and n strongly covary and are not independent free parameters; identical profile forms can be obtained by different combinations of e.g., n and Kp.
+                        % e.g. for m/n (mn) = 0.5, U = 500 m/Ma, (approx) equivalent n and Kp values:
+                        % n = 1, Kp = 3.16225e-6
+                        % n = 2, Kp = 1e-8
+                        % n = 3, Kp = 3.16225e-11
+                        % n = 4, Kp = 1e-13
+m = mn.*n;
+ka = 6.69;
+h = 1.67;               % Inverse of Hack exponent; Hack = 1.67. Values should be >1.6 and <2. 
+c = 1;                  % Basin hydrology, approximating rainfall-runoff (c = 1 for simplest linear scaling between drainage area and discharge; no along-stream losses/gains)
+Ac = 1e6;               % Minimum threshold drainage area to define channels
+
+Kp = 1e-8;              % Fluvial erodibility (covaries with n: see above)
+
+hr_frac = 15;           % Percent of hillslope relief above channel head (10-15 is typical for temperate/unglaciated mountain ranges)
+rho_rock = 2600;        % Rock density used to convert erosion rates to denudation rates [kg/m^3]
+
+% Plotting 
+show_iterative = 1;     % 1 = show iterative plots; 0 = hide. Hiding iterative plots significantly decreases model run time, but will not show plots of model evolution on each iteration.
+
+%% Model Start
+tic
+%Construct topographic domain
+xs = xmin:dx:xmax;
+zs = zeros(size(xs));
+
+switch solve_type
+    case 'convergence rate'
+
+        % Set Accretionary flux parameters, covert ranges to arrays, and set stability parameters 
+        convergence_rate = linspace(Vc_min,Vc_max,Vc_steps);
+        sed_h = T;
+        Lp_limit = 1e6;         % m         % limit for prowedge length, set arbitrarily high to catch non-converging solutions
+        
+        
+        % Enter solve loop
+        for i = 1:length(convergence_rate)
+          
+            
+        %display(['Step ' num2str(i) ' of ' num2str(Vc_steps) ': Vc = ' num2str(convergence_rate(i)*1000) ' mm/yr;  Bm = ' num2str(100*convergence_rate(i)/(Kp*1e12))])
+        Lp_tmp = 1e4;           % m         % initial (arbitrary low) guess for prowedge length for convergence rate iteration
+        
+        if i > 1                            % performance - starts at previous iteration length               
+            Lp_tmp = Lp;
+        end
+        E_ratio = 0;                        % reset erosion rate ratio for convergence rate iteration, used to test mass balance convergence
+        
+        % Plotting flags
+        uniform_r = 0;
+        roe_r = 0;
+        gauss_r = 0;
+        u_flag = 0;
+
+        while E_ratio < 1                   % solve for prowedge length that meets mass balance criterion              
+            Lp = Lp_tmp;
+            Fa = convergence_rate(i).*sed_h;
+            if Lp_tmp > Lp_limit            
+                disp('Wedge length max exceeded')
+                break
+            end
+            
+            % Define orogen topography and topography arrays
+            H = Lp.*tand(alpha_p);          % orogen height
+            Lr = H./tand(alpha_r);          % retrowedge length
+            zs(xs>-Lp&xs<=0) = (H/Lp)*(Lp+xs(xs>-Lp&xs<=0));
+            zs(xs>0&xs<=Lr)=(H/Lr)*(Lr-xs(xs>0&xs<=Lr));
+        
+            % Define river array
+            xp_river = fliplr(abs(xs(xs>-Lp&xs<=0)));
+            
+            % Solve for rainfall using chosen model
+            switch rainfall_model
+                case 'uniform rain'
+                    % Calculate rainfall
+                    R_model = ones(1,length(xs)).*uniform_rainfall_rate;
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = Rp;
+                    uniform_r = 1;
+                
+                case 'roe orographic'
+                    % Calculate rainfall
+                    R_model = roe_orography(xs,zs,u,vf,tau_g,tau_ev,Hm,qo,po,H,Lp,minR);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    roe_r = 1;
+                
+                case 'roe orographic-uniform'
+                    % Calculate rainfall
+                    R_model = roe_orography(xs,zs,u,vf,tau_g,tau_ev,Hm,qo,po,H,Lp,minR);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    % Set uniform rainfall rate equal to the mean of spatially variable rainfall function
+                    Rp = Rp_avg;
+                    %Recalc R_model for plotting
+                    R_model = ones(1,length(xs)).*mean(Rp);
+                    roe_r = 1;
+         
+                case 'gaussian rain'
+                    % Calculate rainfall peak location relative to orogen width for current iteration
+                    R_shift = find(xs == round(max(xp_river)*R_peak_loc,-2)); 
+                    R_peak_loc_tmp = -xs(R_shift); 
+                    % Calculate rainfall
+                    %R_model = gaussian_rainfall(xs,R_peak_amp,R_peak_loc_tmp,R_peak_std,minR,ef_x);
+                    R_model = gaussian_rainfall(xs,R_peak_amp+(R_amp_mod*H),R_peak_loc_tmp,R_peak_std+(R_std_mod*H),minR,ef_x);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    gauss_r = 1;
+                
+                case 'gaussian rain-uniform'
+                    % Calculate rainfall peak location relative to orogen width for current iteration
+                    R_shift = find(xs == round(max(xp_river)*R_peak_loc,-2)); 
+                    R_peak_loc_tmp = -xs(R_shift); 
+                    % Calculate rainfall
+                    R_model = gaussian_rainfall(xs,R_peak_amp,R_peak_loc_tmp,R_peak_std,minR,ef_x);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0); 
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);    
+                    % Set uniform rainfall rate equal to the mean of spatially variable rainfall function
+                    Rp = Rp_avg;
+                    %Recalc R_model for plotting
+                    R_model = ones(1,length(xs)).*mean(Rp);
+                    gauss_r = 1;
+            end                
+            
+
+            % Solve for fluvial topography
+            Kp_p = ones(1,length(xp_river)).*Kp;    % Fluvial erodibility array
+            
+            % Set stability limits for uplift rate and fluvial topography match threshold
+            max_limit = 1e3;    % m/yr      % arbitrary high rate to limit non-converging solutions
+            z_tol = 0.001;      % (~km)     % match threshold to determine acceptable fluvial topography 
+                
+            % Set initial uplift solve parameters
+            Ua = 1e-7;          % m/yr      % initial arbitrary low uplift rate guess
+            Ub = 1e1;           % m/yr      % initial arbitrary high uplift rate guess
+            Uc = (Ua+Ub)/2;                 
+        
+            z_ratio = 0;                    % reset z_ratio for iteration
+            while abs(z_ratio-1) > z_tol
+                Up_tmp = Uc;
+                if Up_tmp > max_limit
+                    disp('Uplift max exceeded')
+                    break
+                end    
+                
+                switch uplift_model
+                    case 'uniform uplift'
+                        % Calculate uplift rate
+                        Up = ones(1,length(xp_river)).*Up_tmp;
+                        u_flag = 1;
+        
+                    case 'gaussian uplift'
+                        % Calculate uplift rate
+                        U_peak_loc_tmp = 1-U_peak_loc;
+                        U_gauss = gaussian_uplift(xp_river,Up_tmp,max(xp_river)*U_peak_loc_tmp,U_peak_std+(U_std_mod*H),0.01*Up_tmp);
+                        Up = ones(1,length(xp_river)).*U_gauss;
+        
+                end
+                
+                % Calculate river profile for current uplift rate
+                [~,zp] = simple_sp_channel(dx,length(xp_river),Ac,Up,Rp,Kp_p,ka,h,c,m,n);   
+                z_ratio = max(zp)/(H*(1-hr_frac/100));
+                
+                % Modify uplift solve parameters for next iteration - midpoint method
+                if z_ratio-1 > 0
+                    Ub = Uc;
+                end
+                if z_ratio-1 < 0
+                    Ua = Uc;
+                end
+                Uc = (Ua+Ub)/2;          
+            end
+        
+            % Calculate river profile for current uplift rate
+            [xp,zp,Ap,Qp,Sp,Pavg_p,Ac_nodes] = simple_sp_channel(dx,length(xp_river),Ac,Up,Rp,Kp_p,ka,h,c,m,n);     
+            
+            xp_river = xp_river-Lp;
+            xp = xp-Lp;
+        
+            node_area = zeros(1,length(xp_river));  
+            for bb = 1:length(Ap)-1
+                node_area(bb) = Ap(bb)-Ap(bb+1);
+            end
+        
+            %scale U&P arrays to river length to account for min upstream area
+            Ac_nodes = floor(((Ac/ka)^(1/h))/dx);
+            node_area(end-Ac_nodes:end) = Ac/Ac_nodes;
+            node_discharge = node_area.*Rp;
+
+            hs_slp_dx = (H-max(zp))/Ac_nodes;
+            min_profile = zeros(1,length(Up));
+            min_profile(1:length(zp)) = zp;
+            for aa = length(zp)+1:length(Up)
+                min_profile(aa) = min_profile(aa-1)+hs_slp_dx;
+            end
+
+            topo_profile = abs(zs(xs>-Lp&xs<=0));   %Record iteration topographic profile
+    
+            % Calculate erosion flux
+            U_eff = sum(Up.*node_area)/Ap(1);   % Effective average rock uplift rate [m/yr]
+            Eflux = sqrt(Lp^2+H^2)*U_eff;                   % [m^2/yr]
+        
+            % Calculate mass balance
+            E_ratio = Eflux/Fa;
+        
+            % Update prowedge width for next iteration
+            Lp_tmp = Lp+Lp_increase;
+        end 
+        %U_peak_std+(U_std_mod*H)
+        % Record accepted parameters for current iteration for plotting
+        Lp_step(i) = Lp;
+        F_E(i) = Eflux;
+        Up_avg(i) = sum(Up.*node_area)/Ap(1);
+        Pavg(i) = Pavg_p(1);
+        H_step(i) = H;
+        F_A(i) = Fa;
+
+        display(['Step ' num2str(i) ' of ' num2str(Vc_steps) ': Vc = ' num2str(convergence_rate(i)*1000) ' mm/yr;  H = ' num2str(H) ' m'])
+
+        
+        % GM chemical weathering
+            % GM weathering flux [t/km^2/yr]
+            [W_gm,zero_counts] = GM_weather(Up);     
+            % GM weathering flux per length downstream
+            W_gm_dx = W_gm.*node_area/1e6;
+            % GM weathering total flux from wedge
+            W_gm_cumulative(i) = sum(W_gm_dx);
+            % GM weathering spatially averaged flux from orogen
+            W_gm_avg(i) = W_gm_cumulative(i)/(Ap(1)/1e6);
+
+            soil(i) = zero_counts;
+        
+        % MAC chemical weathering
+            % MAC concentration and weathering flux [t/km^2/yr]
+            [C_mac,W_mac] = MAC_weather(Up,Rp,topo_profile);
+            % MAC weathering flux per length downstream
+            W_mac_dx = W_mac.*node_area/1e6;
+            % MAC weathering total flux from wedge
+            W_mac_cumulative(i) = sum(W_mac_dx);
+            % MAC weathering spatially averaged flux from orogen
+            W_mac_avg(i) = W_mac_cumulative(i)/(Ap(1)/1e6);
+            % MAC concentration per length downstream
+            C_mac_dx = C_mac.*node_discharge/1e3;
+            % MAC weathering total concentration from wedge
+            C_mac_cumulative(i) = sum(C_mac_dx);
+            % MAC spatially averaged concentration from orogen
+            C_mac_avg(i) = C_mac_cumulative(i)/(Qp(1)/1e3);
+        
+            W_mac_pavg = MAC_weather(Up,node_discharge,topo_profile);
+            W_mac_pavg_outlet(i) = W_mac_pavg(1);
+        
+        % WFT chemical weathering
+            % WFT weathering flux [t/km^2/yr] (1 = soil independent from E; 2 = dependent on relief - see function below for details)
+            [W_west1,W_west2,Temp] = West_weather(Up,Rp,topo_profile);
+            % WFT weathering flux per length downstream
+            W_west1_dx = W_west1.*node_area/1e6;
+            % WFT weathering total flux from wedge
+            W_west1_cumulative(i) = sum(W_west1_dx);
+            % WFT weathering spatially averaged flux from orogen
+            W_west1_avg(i) = W_west1_cumulative(i)/(Ap(1)/1e6);
+            
+            % Same as above for relief-dependent version
+            W_west2_dx = W_west2.*node_area/1e6;
+            W_west2_cumulative(i) = sum(W_west2_dx);
+            W_west2_avg(i) = W_west2_cumulative(i)/(Ap(1)/1e6);   
+        
+        % Iterative Plotting Start  
+        if show_iterative == 1;
+            figure(1)
+            clf;
+            subplot(2,1,1)
+            p1=plot(xs./1e3,R_model,'b-','linewidth',1.5);
+            xlabel('Distance (km)')
+            ylabel('Rainfall (m/yr)')
+            hold on
+            p2=plot(xp/1e3,Pavg_p,'b-.', 'LineWidth', 1.5);
+            p3=plot(xp_river/1e3,Rp_avg,'b--', 'LineWidth', 1.5);
+            xline(-Lp/1e3,'k-');
+            ylim([min(R_model-0.5) max(R_model)+0.5])
+            yyaxis right
+            U1 = plot(xp_river/1e3,Up*1e3,'r-','linewidth',1.5);
+            ylabel('Uplift Rate (mm/yr)')
+            legend([p1 p2 p3 U1],{rainfall_model,'Upstream Avg. Rainfall','Halfwidth Average','Uplift'},'Location','northeast')
+            subplot(2,1,2)
+            z1=plot(xs./1e3,zs,'k-','linewidth',1.5); 
+            xline(-Lp/1e3,'k-');
+            xlabel('Distance (km)')
+            ylabel('Elevation (m)')
+            hold on
+            z2=plot(xp/1e3,zp,'b-');
+            yyaxis right
+            w1 = plot(xp_river/1e3,W_gm,'Color',[0 0.4470 0.7410],'Linewidth',1.5,'LineStyle','-');
+            w2 = plot(xp_river/1e3,W_mac,'Color',[0.8500 0.3250 0.0980],'Linewidth',1.5,'LineStyle','-');
+            w3 = plot(xp_river/1e3,W_west1,'Color',[0.9290 0.6940 0.1250],'Linewidth',1.5,'LineStyle','-');
+            temp = plot(xp_river/1e3,Temp);
+            ax.YAxis(2).Color = [0.15 0.15 0.15];
+            ylabel('Chemical weathering flux [^{ t}/_{km^2\cdotyr }]')
+            legend([z2 w1 w2 w3 temp],{'River Profile','GM flux','MAC flux','WFT flux','Temperatre (K)'},'Location','northeast')
+        else
+        end
+        
+        end
+
+        
+        zero_soil = find(soil>1,1);     % flag to count number of zero soil nodes, delete suppression to display
+
+        % Post-run plots
+        figure(2)
+        clf;
+        subplot(2,2,1)
+        semilogx(convergence_rate*1e3,W_gm_avg);
+        ylim([0 300])
+        xlim([Vc_min*1e3 Vc_max*1e3])
+        xlabel('Convergence Velocity: V_c (m/yr)')
+        ylabel('Silicate Weathering Flux (T/km^2/yr)')
+        hold on
+        semilogx(convergence_rate*1e3,W_mac_avg);
+        semilogx(convergence_rate*1e3,W_west1_avg);
+        yyaxis right
+        semilogx(convergence_rate*1e3,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,2)
+        loglog(convergence_rate*1e3,W_gm_cumulative);
+        xlim([Vc_min*1e3 Vc_max*1e3])
+        ylim([1e4 5e5])
+        xlabel('Convergence Velocity: V_c (mm/yr)')
+        ylabel('Total Silicate Weathering Flux (T/yr)')
+        hold on
+        loglog(convergence_rate*1e3,W_mac_cumulative);
+        loglog(convergence_rate*1e3,W_west1_cumulative);
+        xline(convergence_rate(zero_soil)*1e3)
+        yyaxis right
+        semilogx(convergence_rate*1e3,Pavg,'b--')
+        ylim([0 3])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,3)
+        loglog(convergence_rate*1e3,W_gm_avg./W_gm_avg(1));
+        xlim([Vc_min*1e3 Vc_max*1e3])
+        xlabel('Convergence Velocity: V_c (mm/yr)')
+        ylabel('Normalized Weathering Flux: W/W_0 (T/km^2/yr)')
+        hold on
+        semilogx(convergence_rate*1e3,W_mac_avg./W_mac_avg(1));
+        semilogx(convergence_rate*1e3,W_west1_avg./W_west1_avg(1));
+        yline(1,'k-')
+        ylim([2e-2 2])
+        yyaxis right
+        semilogx(convergence_rate*1e3,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,4)
+        loglog(convergence_rate*1e3,W_gm_cumulative./W_gm_cumulative(1));
+        xlim([Vc_min*1e3 Vc_max*1e3])
+        ylim([0.05 20])
+        xlabel('Convergence Velocity: V_c (mm/yr)')
+        ylabel('Normalized Total Weathering Flux: W/W_0 (T/yr)')
+        hold on
+        loglog(convergence_rate*1e3,W_mac_cumulative./W_mac_cumulative(1));
+        loglog(convergence_rate*1e3,W_west1_cumulative./W_west1_cumulative(1));
+        yline(1,'k-')
+        yyaxis right
+        semilogx(convergence_rate*1e3,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        if uniform_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif uniform_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif roe_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        else
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        end
+        
+        figure(3)
+        clf;
+        subplot(2,2,1)
+        semilogx(Up_avg*1e3*rho_rock,W_gm_avg);
+        xlim([min(Up_avg)*1e3*rho_rock max(Up_avg)*1e3*rho_rock])
+        xlabel('Denudation Rate (t/km^2/yr)')
+        ylabel('Silicate Weathering Flux (T/km^2/yr)')
+        hold on
+        semilogx(Up_avg*1e3*rho_rock,W_mac_avg);
+        semilogx(Up_avg*1e3*rho_rock,W_west1_avg);
+        yyaxis right
+        semilogx(Up_avg*1e3*rho_rock,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,2)
+        loglog(Up_avg*1e3*rho_rock,W_gm_cumulative);
+        xlim([min(Up_avg)*1e3*rho_rock max(Up_avg)*1e3*rho_rock])
+        ylim([10^3 10^6])
+        xlabel('Denudation Rate (t/km^2/yr)')
+        ylabel('Total Silicate Weathering Flux (T/yr)')
+        hold on
+        loglog(Up_avg*1e3*rho_rock,W_mac_cumulative);
+        loglog(Up_avg*1e3*rho_rock,W_west1_cumulative);
+        yyaxis right
+        semilogx(Up_avg*1e3*rho_rock,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,3)
+        loglog(Up_avg*1e3*rho_rock,W_gm_avg./W_gm_avg(1));
+        xlim([min(Up_avg)*1e3*rho_rock max(Up_avg)*1e3*rho_rock])
+        xlabel('Denudation Rate (t/km^2/yr)')
+        ylabel('Normalized Weathering Flux: W/W_0 (T/km^2/yr)')
+        hold on
+        semilogx(Up_avg*1e3*rho_rock,W_mac_avg./W_mac_avg(1));
+        semilogx(Up_avg*1e3*rho_rock,W_west1_avg./W_west1_avg(1));
+        yline(1,'k-')
+        ylim([2e-2 2])
+        %ylim([0 1.2])
+        yyaxis right
+        semilogx(Up_avg*1e3*rho_rock,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,4)
+        loglog(Up_avg*1e3*rho_rock,W_gm_cumulative./W_gm_cumulative(1));
+        xlim([min(Up_avg)*1e3*rho_rock max(Up_avg)*1e3*rho_rock])
+        ylim([0.05 20])
+        xlabel('Denudation Rate (t/km^2/yr)')
+        ylabel('Normalized Total Weathering Flux: W/W_0 (T/yr)')
+        hold on
+        loglog(Up_avg*1e3*rho_rock,W_mac_cumulative./W_mac_cumulative(1));
+        loglog(Up_avg*1e3*rho_rock,W_west1_cumulative./W_west1_cumulative(1));
+        yline(1,'k-')
+        yyaxis right
+        semilogx(Up_avg*1e3*rho_rock,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        if uniform_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif uniform_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        elseif roe_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        else
+            sgtitle(['Case: T=' num2str(T/1e3) 'km  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn) ', Kp=' num2str(Kp)], 'FontSize', 11)
+        end
+
+        toc
+
+    case 'erodibility'
+        
+        % Set Accretionary flux parameters, covert ranges to arrays, and set stability parameters 
+        K_factor = linspace(0.1*Kp,10*Kp,Kp_steps);
+        convergence_rate = Vc_slice;
+        sed_h = T;
+        Lp_limit = 1e6;         % m         % limit for prowedge length, set arbitrarily high to catch non-converging solutions
+        
+        % Enter solve loop
+        for i = length(K_factor):-1:1
+        display(['Step ' num2str(Kp_steps+1-i) ' of ' num2str(Kp_steps) ': Kp = ' num2str(K_factor(i))])
+        
+        Lp_tmp = 1e4;           % m         % initial (arbitrary low) guess for prowedge length for convergence rate iteration
+        if i < length(K_factor)             % performance - starts at previous iteration length               
+            Lp_tmp = Lp;
+        end
+        
+        
+        E_ratio = 0;                        % reset erosion rate ratio for convergence rate iteration, used to test mass balance convergence
+        
+        % Plotting flags
+        uniform_r = 0;
+        roe_r = 0;
+        gauss_r = 0;
+        u_flag = 0;
+
+        while E_ratio < 1                   % solve for prowedge length that meets mass balance criterion              
+            Lp = Lp_tmp;
+            Fa = convergence_rate.*sed_h;
+            if Lp_tmp > Lp_limit
+                disp('Wedge length max exceeded')
+                break
+            end
+            
+            % Define orogen topography and topography arrays
+            H = Lp.*tand(alpha_p);          % orogen height
+            Lr = H./tand(alpha_r);          % retrowedge length
+            zs(xs>-Lp&xs<=0) = (H/Lp)*(Lp+xs(xs>-Lp&xs<=0));
+            zs(xs>0&xs<=Lr)=(H/Lr)*(Lr-xs(xs>0&xs<=Lr));
+        
+            % Define river array
+            xp_river = fliplr(abs(xs(xs>-Lp&xs<=0)));
+            
+            % Solve for rainfall using chosen model
+            switch rainfall_model
+                case 'uniform rain'
+                    % Calculate rainfall
+                    R_model = ones(1,length(xs)).*uniform_rainfall_rate;
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = Rp;
+                    uniform_r = 1;
+                
+                case 'roe orographic'
+                    % Calculate rainfall
+                    R_model = roe_orography(xs,zs,u,vf,tau_g,tau_ev,Hm,qo,po,H,Lp,minR);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    roe_r = 1;
+                
+                case 'roe orographic-uniform'
+                    % Calculate rainfall
+                    R_model = roe_orography(xs,zs,u,vf,tau_g,tau_ev,Hm,qo,po,H,Lp,minR);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    % Set uniform rainfall rate equal to the mean of spatially variable rainfall function
+                    Rp = Rp_avg;
+                    roe_r = 1;
+         
+                case 'gaussian rain'
+                    % Calculate rainfall peak location relative to orogen width for current iteration
+                    
+                    R_shift = find(xs == round(max(xp_river)*R_peak_loc,-2)); 
+                    R_peak_loc_tmp = -xs(R_shift); 
+                    % Calculate rainfall
+                    R_model = gaussian_rainfall(xs,R_peak_amp,R_peak_loc_tmp,R_peak_std,minR,ef_x);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0);
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);
+                    gauss_r = 1;
+                
+                case 'gaussian rain-uniform'
+                    % Calculate rainfall peak location relative to orogen width for current iteration
+                    R_shift = find(xs == round(max(xp_river)*R_peak_loc,-2)); 
+                    R_peak_loc_tmp = -xs(R_shift); 
+                    % Calculate rainfall
+                    R_model = gaussian_rainfall(xs,R_peak_amp,R_peak_loc_tmp,R_peak_std,minR,ef_x);
+                    % Modify range to fit orogen for current iteration
+                    Rp = R_model(xs>-Lp&xs<=0); 
+                    % Average prowedge rainfall
+                    Rp_avg = ones(1,length(xp_river)).*mean(Rp);    
+                    % Set uniform rainfall rate equal to the mean of spatially variable rainfall function
+                    Rp = Rp_avg;
+                    gauss_r = 1;
+            end                
+            
+            % Solve for fluvial topography
+            Kp_p = ones(1,length(xp_river)).*(K_factor(i));    % Fluvial erodibility array
+            
+            % Set stability limits for uplift rate and fluvial topography match threshold
+            max_limit = 1e3;    % m/yr      % arbitrary high rate to limit non-converging solutions
+            z_tol = 0.001;      % (~km)     % match threshold to determine acceptable fluvial topography 
+                
+            % Set initial uplift solve parameters
+            Ua = 1e-7;          % m/yr      % initial arbitrary low uplift rate guess
+            Ub = 1e1;           % m/yr      % initial arbitrary high uplift rate guess
+            Uc = (Ua+Ub)/2;                 
+        
+            z_ratio = 0;                    % reset z_ratio for iteration
+            while abs(z_ratio-1) > z_tol
+                Up_tmp = Uc;
+                if Up_tmp > max_limit
+                    disp('Uplift max exceeded')
+                    break
+                end    
+                
+                switch uplift_model
+                    case 'uniform uplift'
+                        % Calculate uplift rate
+                        Up = ones(1,length(xp_river)).*Up_tmp;
+                        u_flag = 1;
+        
+                    case 'gaussian uplift'
+                        % Calculate uplift rate
+                        U_peak_loc_tmp = 1-U_peak_loc;
+                        U_gauss = gaussian_uplift(xp_river,Up_tmp,max(xp_river)*U_peak_loc_tmp,U_peak_std,0.01*Up_tmp);
+                        Up = ones(1,length(xp_river)).*U_gauss;
+        
+                end
+                
+                % Calculate river profile for current uplift rate
+                [~,zp] = simple_sp_channel(dx,length(xp_river),Ac,Up,Rp,Kp_p,ka,h,c,m,n);   
+                z_ratio = max(zp)/(H*(1-hr_frac/100));
+                
+                % Modify uplift solve parameters for next iteration - midpoint method
+                if z_ratio-1 > 0
+                    Ub = Uc;
+                end
+                if z_ratio-1 < 0
+                    Ua = Uc;
+                end
+                Uc = (Ua+Ub)/2;          
+            end
+        
+            % Calculate river profile for current uplift rate
+            [xp,zp,Ap,Qp,Sp,Pavg_p,Ac_nodes] = simple_sp_channel(dx,length(xp_river),Ac,Up,Rp,Kp_p,ka,h,c,m,n);     
+           
+            xp_river = xp_river-Lp;
+            xp = xp-Lp;
+        
+            node_area = zeros(1,length(xp_river));  
+            for bb = 1:length(Ap)-1
+                node_area(bb) = Ap(bb)-Ap(bb+1);
+            end
+
+            topo_profile = abs(zs(xs>-Lp&xs<=0));   %Record iteration topographic profile
+        
+            %scale U&P arrays to river length to account for min upstream area
+            Ac_nodes = floor(((Ac/ka)^(1/h))/dx);
+            node_area(end-Ac_nodes:end) = Ac/Ac_nodes;
+            node_discharge = node_area.*Rp;
+        
+            % Calculate erosion flux
+            Eflux = sum(Up.*node_area)/(Ap(1)/Lp);
+        
+            % Calculate mass balance
+            E_ratio = Eflux/Fa;
+        
+            % Update prowedge width for next iteration            
+            Lp_tmp = Lp+Lp_increase;
+        end                            
+        
+        % Record accepted parameters for current iteration for plotting
+        Lp_step(i) = Lp;
+        F_E(i) = Eflux;
+        Pavg(i) = Pavg_p(1);
+        H_step(i) = H;
+        F_A = ones(1,Kp_steps).*(convergence_rate*T);
+               
+        % GM chemical weathering
+            % GM weathering flux [t/km^2/yr]
+            [W_gm,zero_counts] = GM_weather(Up);     
+            % GM weathering flux per length downstream
+            W_gm_dx = W_gm.*node_area/1e6;
+            % GM weathering total flux from wedge
+            W_gm_cumulative(i) = sum(W_gm_dx);
+            % GM weathering spatially averaged flux from orogen
+            W_gm_avg(i) = W_gm_cumulative(i)/(Ap(1)/1e6);
+
+            soil(i) = zero_counts;
+        
+        % MAC chemical weathering
+            % MAC concentration and weathering flux [t/km^2/yr]
+            [C_mac,W_mac] = MAC_weather(Up,Rp,topo_profile);
+            % MAC weathering flux per length downstream
+            W_mac_dx = W_mac.*node_area/1e6;
+            % MAC weathering total flux from wedge
+            W_mac_cumulative(i) = sum(W_mac_dx);
+            % MAC weathering spatially averaged flux from orogen
+            W_mac_avg(i) = W_mac_cumulative(i)/(Ap(1)/1e6);
+            % MAC concentration per length downstream
+            C_mac_dx = C_mac.*node_discharge/1e3;
+            % MAC weathering total concentration from wedge
+            C_mac_cumulative(i) = sum(C_mac_dx);
+            % MAC spatially averaged concentration from orogen
+            C_mac_avg(i) = C_mac_cumulative(i)/(Qp(1)/1e3);
+        
+            W_mac_pavg = MAC_weather(Up,node_discharge,topo_profile);
+            W_mac_pavg_outlet(i) = W_mac_pavg(1);
+        
+        % WFT chemical weathering
+            % WFT weathering flux [t/km^2/yr] (1 = soil independent from E; 2 = dependent on relief - see function below for details)
+            [W_west1,W_west2,Temp] = West_weather(Up,Rp,topo_profile);
+            % WFT weathering flux per length downstream
+            W_west1_dx = W_west1.*node_area/1e6;
+            % WFT weathering total flux from wedge
+            W_west1_cumulative(i) = sum(W_west1_dx);
+            % WFT weathering spatially averaged flux from orogen
+            W_west1_avg(i) = W_west1_cumulative(i)/(Ap(1)/1e6);
+            
+            % Same as above for relief-dependent version
+            W_west2_dx = W_west2.*node_area/1e6;
+            W_west2_cumulative(i) = sum(W_west2_dx);
+            W_west2_avg(i) = W_west2_cumulative(i)/(Ap(1)/1e6);        
+        
+        % Iterative (syn-run) Plotting Start   
+        if show_iterative == 1
+            figure(1)
+            clf;
+            subplot(2,1,1)
+            p1=plot(xs./1e3,R_model,'b-','linewidth',1.5);
+            xlabel('Distance (km)')
+            ylabel('Rainfall (m/yr)')
+            hold on
+            p2=plot(xp/1e3,Pavg_p,'b-.', 'LineWidth', 1.5);
+            p3=plot(xp_river/1e3,Rp_avg,'b--', 'LineWidth', 1.5);
+            xline(-Lp/1e3,'k-');
+            ylim([min(R_model-0.5) max(R_model)+0.5])
+            yyaxis right
+            U1 = plot(xp_river/1e3,Up*1e3,'r-','linewidth',1.5);
+            ylabel('Uplift Rate (mm/yr)')
+            legend([p1 p2 p3 U1],{rainfall_model,'Upstream Avg. Rainfall','Halfwidth Average','Uplift'},'Location','northeast')
+            subplot(2,1,2)
+            z1=plot(xs./1e3,zs,'k-','linewidth',1.5); 
+            xline(-Lp/1e3,'k-');
+            xlabel('Distance (km)')
+            ylabel('Elevation (m)')
+            hold on
+            z2=plot(xp/1e3,zp,'b-');
+            yyaxis right
+            w1 = plot(xp_river/1e3,W_gm,'Color',[0 0.4470 0.7410],'Linewidth',1.5,'LineStyle','-');
+            w2 = plot(xp_river/1e3,W_mac,'Color',[0.8500 0.3250 0.0980],'Linewidth',1.5,'LineStyle','-');
+            w3 = plot(xp_river/1e3,W_west1,'Color',[0.9290 0.6940 0.1250],'Linewidth',1.5,'LineStyle','-');
+            ax.YAxis(2).Color = [0.15 0.15 0.15];
+            ylabel('Chemical weathering flux [^{ t}/_{km^2\cdotyr }]')
+            legend([z2 w1 w2 w3],{'River Profile','GM flux','MAC flux','WFT flux'},'Location','northeast')
+        else 
+        end
+
+        end
+
+        Kp_ix = find(K_factor == Kp);   % find Kp factor to scale plots
+        zero_soil = find(soil>1,1);     % flag to count number of zero soil nodes, delete suppression to display
+
+        % Post-run plots
+        figure(2)
+        clf;
+        subplot(2,2,1)
+        semilogx(K_factor,W_gm_avg);
+        xlim([min(K_factor) max(K_factor)])
+        xlabel('K_p')
+        ylabel('Silicate Weathering Flux (T/km^2/yr)')
+        hold on
+        semilogx(K_factor,W_mac_avg);
+        semilogx(K_factor,W_west1_avg);
+        yyaxis right
+        semilogx(K_factor,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,2)
+        loglog(K_factor,W_gm_cumulative);
+        xlim([min(K_factor) max(K_factor)])
+        ylim([10^3 10^6])
+        xlabel('K_p')
+        ylabel('Total Silicate Weathering Flux (T/yr)')
+        hold on
+        loglog(K_factor,W_mac_cumulative);
+        loglog(K_factor,W_west1_cumulative);
+        yyaxis right
+        semilogx(K_factor,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,3)
+        semilogx(K_factor,W_gm_avg./W_gm_avg(Kp_ix));
+        xlim([min(K_factor) max(K_factor)])
+        xlabel('K_p')
+        ylabel('Normalized Weathering Flux: W/W_0 (T/km^2/yr)')
+        hold on
+        semilogx(K_factor,W_mac_avg./W_mac_avg(Kp_ix));
+        semilogx(K_factor,W_west1_avg./W_west1_avg(Kp_ix));
+        yline(1,'k-')
+        ylim([0 1.2])
+        yyaxis right
+        semilogx(K_factor,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        subplot(2,2,4)
+        loglog(K_factor,W_gm_cumulative./W_gm_cumulative(Kp_ix));
+        xlim([min(K_factor) max(K_factor)])
+        xlabel('K_p')
+        ylabel('Normalized Total Weathering Flux: W/W_0 (T/yr)')
+        hold on
+        loglog(K_factor,W_mac_cumulative./W_mac_cumulative(Kp_ix));
+        loglog(K_factor,W_west1_cumulative./W_west1_cumulative(Kp_ix));
+        yline(1,'k-')
+        yyaxis right
+        semilogx(K_factor,Pavg,'b--')
+        ylim([0 5])
+        ylabel('Average Rainfall (m)')
+        legend('Gabet & Mudd (2009)','Maher & Chamberlain (2013)','West (2012)','Location','northwest')
+        hold off
+        if uniform_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        elseif uniform_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model = ' rainfall_model ' (' num2str(uniform_rainfall_rate) 'm/yr)  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        elseif gauss_r == 1 && u_flag == 0
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model=' rainfall_model ' (' num2str(R_peak_amp) ',' num2str(R_peak_loc) ',' num2str(R_peak_std) ',' num2str(minR) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        elseif roe_r == 1 && u_flag == 1
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model '  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        else
+            sgtitle(['Case: T=' num2str(T/1e3) 'km V_c=' num2str(Vc_slice*1e3) 'mm/yr  Rainfall model= ' rainfall_model ' (' num2str(u) ',' num2str(vf) ',' num2str(tau_g) ',' num2str(tau_ev) ',' num2str(Hm) ',' num2str(qo) ')  Uplift model=' uplift_model ' (' num2str(U_peak_loc) ',' num2str(U_peak_std) ')  SPM: n=' num2str(n) ', m/n=' num2str(mn)], 'FontSize', 11)
+        end 
+ 
+        toc
+end
+end
+
+%% Sub functions
+
+function [R] = roe_orography(xs,zs,u,vf,tau_g,tau_ev,Hm,qo,po,H,L1,Pmin)
+    % with no evaporation
+    R = zeros(size(xs));
+    % rain on windward
+    z_min = zs(xs<=0)-(u*tau_g*H/L1);
+    R(xs<=0) = ((po*qo*u*H)/L1).*(((L1*vf)/(u*H))/(((L1*vf)/(u*H))-1)).*...
+        (exp(-z_min./Hm)-exp(-(((L1*vf)/(u*H)).*(z_min./Hm))));  
+    
+    % rain on leeward
+    z_min = H+((xs(xs>0).*vf)./u)-((u*tau_g*H)/L1);
+    R(xs>0) = (po*qo*u*Hm/L1).*(((L1*vf)/(u*H))/(((L1*vf)/(u*H))-1)).*...
+        exp(-xs(xs>0)/(u*tau_ev)).*exp(-z_min./Hm).*...
+        (1-exp(-(vf/(Hm*u)).*(L1-u*tau_g).*(1-((u*H)/(vf*L1)))));
+
+    % adjustments
+    R(R < 0) = 0;
+    scale = (3600*24*365.25)/1e6/1e3/8.64;
+    R = R.*scale;
+    %set R floor incoming
+    Rmax_xs = find(R == max(R));
+    %R(xs < Rmax_xs & R<=0.5)=Pmin;
+    R(xs<xs(Rmax_xs))=max(R);
+end
+
+function [R] = gaussian_rainfall(xs,ampP,locP,stdP,minP,efolding_x)
+    R = zeros(size(xs));
+    R(xs<=0) = minP + ampP*exp(-((xs(xs<=0)-locP).^2)./(2*stdP.^2));    
+    R(xs>0) = R(xs==0)*exp(-xs(xs>0)/efolding_x);
+end
+
+function [U] = gaussian_uplift(x_river,ampU,locU,stdU,minU)
+    U = minU + ampU*exp(-((x_river-locU).^2)./(2*stdU.^2));     
+end
+
+function [x,z,A,Q,S,Pavg,Ac_nodes] = simple_sp_channel(dx,nodes,A_crit,U,P,K,ka,h,c,m,n)
+    %inelegant but functional
+    Ac_nodes = floor(((A_crit/ka)^(1/h))/dx);
+    nodes = nodes - Ac_nodes;
+    x = linspace(1,nodes*dx,nodes);
+    x_down = zeros(1,nodes);
+    A = zeros(1,nodes);
+    for ii = 1:nodes
+        x_down(ii) = nodes*dx - x(ii);
+        A(ii) = A_crit + ka*x_down(ii)^h;
+    end
+    Q = ones(1,nodes);
+    Q(end)= mean(P(nodes:end))*(A_crit);
+    for jj = nodes-1:-1:1
+        Q(jj) = (abs(A(jj+1)-A(jj)))*P(jj)+Q(jj+1);
+    end
+    Q = Q.^c;
+    S = ones(1,nodes);
+    U_tmp = U(1:nodes);
+    K_tmp = K(1:nodes);
+    S = S.*((U_tmp./K_tmp).^(1/n).*Q.^(-m/n));
+    z = zeros(1,nodes);
+    for kk = 2:nodes
+        z(kk) = z(kk-1) + S(kk-1)*dx;
+    end
+    Pavg = Q./A;   
+end
+
+function [W,zero_counts] = GM_weather(U)
+    chi_m = 0.62;           % [ ]
+    sigma = -0.45; %[-0.45] % [ ]
+    k_h = 1e4;     %[1e5]   % [t/km^2/yr]
+    phi = 2300;    %[2300]  % [km^-1]  porosity 
+    rho = 1300;             % [kg/m^3] soil density
+    pr = 2700;              % [kg/m^2] rock density
+
+    E = U.*(pr/1000)*1e6;   % [t/km^2/yr]
+
+    % K calc for K-spar
+    a = 1.020e-5;           % [mol/m^2/yr]
+    b = 13.6;               % [ ]
+    w_m = 0.2782;           % [kg/mol] Molar mass
+    rho_m = 2300;           % [kg/m^3] Mineral density (K-spar)
+    D = 2.8e-5;             % [m] grainsize
+    
+    Kw = (6.*a.*b.*w_m)./(D.*rho_m);     % [yr^-1]
+
+    h = log(E./k_h)./-phi;              % [km] Soil thickness   
+    hmin = 1e-6;                        % [km]
+    h(h<hmin)=hmin;
+    
+    T = 1e6*rho.*h./E;                      % [yr] Soil residence time
+    W = E.*chi_m.*(1-exp((-(Kw.*T.^(sigma+1))./(sigma+1)))); % [t/km^2/yr] Weathering flux
+
+    zero_counts = length(find(h==hmin));
+end
+
+function [C,W] = MAC_weather(U,q,topo_pro) 
+    phi = 0.175;        % [ ] Effective porosity
+    tau = exp(2);       % [ ] Scaling factor
+    Ceq = 375;          % [umol/L] Max concentration at "thermodynamic limit" (alt: 327-380)
+    A = 0.1;            % [m^2/g] Specific surface area (alt: 0.03?)
+    k_eff = 8.7e-6;     % [mol/m^2/yr] 
+    Si_mol = 1.67;      % [ ] Stoichiometric ratio of mols Si to mols Plag - needed for conversion to fluxes
+    m = 270;            % [g/mol] Molar mass
+    Xr = 0.36;          % [ ] Mineral concentration in fresh rock (reactive only) 17.8 wt% kpar, 18.2 wt% plag
+    p_b = 2.23;         % [g/cm^3] 
+    p_soil = 1.3e9;     % [t/km^3]
+    p_sf = 1000*p_b/phi;% [kg/m^3]   
+    T0 = 15+273.15;     % [K] Nominal temperature (15 C)
+    Lr = 6.5;           % [K/km] Lapse rate (average = 6.5; set to 0 for constant temperature)
+    Ea = 38000;         % [J/mol] Activation energy (alt: 38000)
+    R = 8.314;          % [J/mol K] Gas constant
+
+    Temp = T0 - Lr/1000.*topo_pro;
+    k_eff = k_eff*exp(Ea/R.*(1/T0-1./Temp));
+
+    % Rock density
+    pr = 2700;              % [kg/m^3]
+    E = U.*pr*1e3;          % [t/km^2/yr]
+    
+    %q catch - necessary to handle rainfall going to zero at toe of wedge in Roe rainfall model
+    q(q<=0.01) = 0.01;
+    
+    % Model calc
+    h = log(E./10^4.01)./-(p_b*1000);   % [km] Same relationship as in G&M 2009;    
+    hmin = 1e-6;                        % [km] - minimum soil thickness; arbitrarily set to low, nonzero value for numerical stability
+    h(h<hmin)=hmin;
+
+    Ts = (p_soil.*h)./E;                                % [yr] Soil residence time or soil age - soil density assumed to be 1.3e9 t/km^3;
+    Xs = Xr./(1+(m.*k_eff.*A.*Ts));                     % [ ] Mineral concentration in soil (reactive only)
+    fw = Xs./Xr;                                        % [ ] fraction of fresh minerals (Xsoil/Xrock)
+    Dw = 1e6.*(h*1000.*phi.*p_sf.*k_eff.*A.*fw)./Ceq;   % [m/yr]
+    C = Ceq.*(tau.*Dw./q)./(1+(tau.*Dw./q));            % [umol/L] Concentration
+    W = C.*q*m/1000/Si_mol;                             % [t/km^2/yr] Si weathering flux
+end
+
+function [W1,W2,T] = West_weather(U,Q,topo_pro)
+    Xm = 0.09;                          % [ ] (alt: 0.04 to 0.13)
+    Kw = 2.6e-4;                         % [1/yr] (alt:7.6e-6 to 1.2e-3)
+    kwf = 7.6e-5;                        % (alt: 1.5e-6 to 3e-4) *1e3 for Q in m/yr
+    Ea = 45.3;                          % [kJ/mol] (alt: 14.6 to 79.2)
+    z = 8.9*1e6;                        % [t/m^2] (alt: 0.26 to 41)
+    sig_1 = 0.89;                       % (alt: 0.66 to 1.13)
+    R = 8.314;                          % [J/mol K]
+    T0 = 273.15+11.1;                   % [K]
+    T = T0 - 6.5.*(topo_pro./1000);      % [K] (alt:280, T0)
+    a = 1.4e-6;                         % empirical value from Montgomery and Brandon (2002)
+    b = 1.8;                            % empirical value from Montgomery and Brandon (2002)
+    
+    Q = Q*1e3;                         % [mm]
+    pr = 2700;                         % [kg/m^3]
+    E = U.*(pr/1000)*1e6;              % [t/km^2/yr]
+    
+    
+    % Fixed weathering zone thickness
+    W1 = E.*Xm.*(1-exp(-Kw.*(1-exp(-kwf.*Q)).*exp((Ea./(R.*T0))-(Ea./(R.*T))).*(z./E).^sig_1./sig_1)); % [t/km^2/yr]
+    
+    % Weathering zone thickness scales with relief - empirical values (a & b) from Montgomery and Brandon (2002)
+    zr = (E./a).^(1/b);
+    W2 = E.*Xm.*(1-exp(-Kw.*(1-exp(-kwf.*Q)).*exp((Ea./(R.*T0))-(Ea./(R.*T))).*(zr./E).^sig_1./sig_1)); % [t/km^2/yr]
+end
